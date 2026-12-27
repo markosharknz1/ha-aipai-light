@@ -742,6 +742,16 @@ class AipaiLightHub:
             return
         from .schedule import curve_to_csv
 
+        # Lock in the clean day layer BEFORE the first scaled write. Without a
+        # stored layer (a schedule made in the vendor app, never saved from the
+        # designer) _day_base() falls back to the device curves - which this
+        # write is about to replace with dimmed ones. The next step would then
+        # scale its own output, compounding downward, and "off" could never
+        # bring the original schedule back.
+        if self.day_curves is None:
+            self.day_curves = self._day_base()
+            self._persist_day()
+
         rows = [curve_to_csv(c) for c in self._compose(self._day_base())]
         self.apply_schedule(road_data=rows)  # mode unchanged
 
