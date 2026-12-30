@@ -20,7 +20,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import DOMAIN, OWNERS
 from .experimental import ExperimentalDeviceHub
 from .experimental_entities import build_entities
 from .hub import AipaiLightHub
@@ -37,6 +37,7 @@ async def async_setup_entry(
             AipaiReliabilitySensor(hub),
             AipaiAcclimationSensor(hub),
             AipaiMoonlightSensor(hub),
+            AipaiControlSensor(hub),
         ])
         hub.request_refresh()
     elif isinstance(hub, ExperimentalDeviceHub):
@@ -299,4 +300,45 @@ class AipaiScheduleSensor(SensorEntity):
             "moon": self._hub.moon,
             "last_command": self._hub.last_ack,
             "off_until": self._hub.off_until.isoformat() if self._hub.off_until else None,
+            "controlled_by": self._hub.owner,
+        }
+
+
+class AipaiControlSensor(SensorEntity):
+    """What has the light right now: its schedule, manual levels, or one of the
+    overrides (night feeding, a scene, a storm, a timed lights-off).
+
+    One answer for the whole light, so a dashboard or automation never has to
+    piece it together from several switches."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "controlled_by"
+    _attr_icon = "mdi:account-switch"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(OWNERS)
+
+    def __init__(self, hub: AipaiLightHub) -> None:
+        self._hub = hub
+        self._attr_unique_id = f"{hub.serial}_controlled_by"
+        self._attr_device_info = hub.device_info
+        hub.register_entity(self)
+
+    @property
+    def available(self) -> bool:
+        return self._hub.available and self._hub.has_state
+
+    @property
+    def native_value(self) -> str:
+        return self._hub.owner
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        hub = self._hub
+        return {
+            # Which scene, while one is showing.
+            "scene": hub.scene_name,
+            # What the light goes back to when the current override ends.
+            "returns_to": hub.returns_to,
+            "off_until": hub.off_until.isoformat() if hub.off_until else None,
         }

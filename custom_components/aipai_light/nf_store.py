@@ -25,6 +25,7 @@ class NightFeedStore:
     """Active night-feeding state per light, keyed by serial."""
 
     def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
         self._store: Store = Store(hass, _STORE_VERSION, _STORE_KEY)
         self._data: dict[str, dict[str, Any]] = {}
 
@@ -45,6 +46,13 @@ class NightFeedStore:
     async def async_clear(self, serial: str) -> None:
         if self._data.pop(str(serial), None) is not None:
             await self._async_write()
+
+    def discard(self, serial: str) -> None:
+        """Forget an entry right now (in memory), writing the file in the
+        background. For callers that can't await - and it can never race a
+        later ``async_set`` the way a queued ``async_clear`` could."""
+        if self._data.pop(str(serial), None) is not None:
+            self._hass.async_create_task(self._async_write())
 
 
 async def async_get_nf_store(hass: HomeAssistant) -> NightFeedStore:

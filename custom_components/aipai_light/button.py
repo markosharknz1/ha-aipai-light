@@ -103,11 +103,13 @@ class _AipaiSceneButton(ButtonEntity):
     def available(self) -> bool:
         return self._hub.available
 
+    _scene = "scene"   # reported by the Controlled by sensor while it shows
+
     def _levels(self) -> list[int]:
         raise NotImplementedError
 
     async def async_press(self) -> None:
-        self._hub.apply_scene(self._levels())
+        self._hub.apply_scene(self._levels(), self._scene)
 
 
 class AipaiMaintenanceSceneButton(_AipaiSceneButton):
@@ -115,6 +117,7 @@ class AipaiMaintenanceSceneButton(_AipaiSceneButton):
 
     _attr_name = "Maintenance light"
     _attr_icon = "mdi:wrench"
+    _scene = "maintenance"
 
     def __init__(self, hub: AipaiLightHub) -> None:
         super().__init__(hub)
@@ -130,6 +133,7 @@ class AipaiViewingSceneButton(_AipaiSceneButton):
 
     _attr_name = "Viewing / photo"
     _attr_icon = "mdi:camera"
+    _scene = "viewing"
 
     def __init__(self, hub: AipaiLightHub) -> None:
         super().__init__(hub)

@@ -44,6 +44,21 @@ DEFAULT_ACCLIM_WEEKS = 4
 # Moon sync: the new-moon floor level (% of the night light) under the lunar ramp.
 DEFAULT_MOON_FLOOR = 0
 
+# What currently controls a light's output (hub.owner). Exactly one applies:
+# a "look" (night feeding / a scene / a storm) sits on top, a timed lights-off
+# sits underneath it, and under both is what the light was doing before -
+# following its schedule, or holding manual levels.
+OWNER_SCHEDULE = "schedule"
+OWNER_MANUAL = "manual"
+OWNER_NIGHT_FEED = "night_feeding"
+OWNER_SCENE = "scene"
+OWNER_STORM = "storm"
+OWNER_LIGHTS_OFF = "lights_off"
+OWNERS = [
+    OWNER_SCHEDULE, OWNER_MANUAL, OWNER_NIGHT_FEED,
+    OWNER_SCENE, OWNER_STORM, OWNER_LIGHTS_OFF,
+]
+
 # Verified device type (has real hardware behind it).
 DEVICE_TYPE_LIGHT = "light"
 

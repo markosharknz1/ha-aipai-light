@@ -87,11 +87,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if device_type == DEVICE_TYPE_LIGHT:
         from .off_store import async_get_off_store
 
+        from .nf_store import async_get_nf_store
+
         off_store = await async_get_off_store(hass)
         hub.attach_off_store(off_store)
+        nf_store = await async_get_nf_store(hass)
+        hub.attach_nf_store(nf_store)
+        nf_pending = nf_store.get(serial)
         pending = off_store.get(serial)
         if pending:
-            await hub.async_restore_off(pending)
+            # A night feed showing on top of the lights-off must not be blanked.
+            await hub.async_restore_off(pending, covered=bool(nf_pending))
 
         from .night_store import async_get_night_store
 
@@ -110,11 +116,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         # Re-adopt an active night-feeding (manual red look) across a restart, so
         # the switch state is right and turning it off restores the prior look.
-        from .nf_store import async_get_nf_store
-
-        nf_store = await async_get_nf_store(hass)
-        hub.attach_nf_store(nf_store)
-        nf_pending = nf_store.get(serial)
         if nf_pending:
             await hub.async_restore_night_feed(nf_pending)
 

@@ -15,7 +15,16 @@ from homeassistant.helpers.event import (
 )
 from homeassistant.util import dt as dt_util
 
-from .const import DEFAULT_LABELS, DOMAIN
+from .const import (
+    DEFAULT_LABELS,
+    DOMAIN,
+    OWNER_LIGHTS_OFF,
+    OWNER_MANUAL,
+    OWNER_NIGHT_FEED,
+    OWNER_SCENE,
+    OWNER_SCHEDULE,
+    OWNER_STORM,
+)
 from .mqtt_client import AipaiMqttClient
 from .protocol import LightState, build_saveconfig, cmd_to_pct, parse_readconfig, pct_to_cmd
 
@@ -81,19 +90,21 @@ class AipaiLightHub:
         # or None. Scales the whole composed schedule, climbing to 100% daily.
         self.acclim: dict[str, Any] | None = None
         self._daily_unsub = None          # shared 00:05 tick (acclimation + moon sync)
-        self._storm_active = False        # a lightning storm effect is running
         # Moon sync: scale the simulated night light by tonight's lunar illumination.
         self.moon_sync = False
         self.moon_floor = 0               # new-moon level % (floor under the ramp)
-        # Timed lights-off state.
+        # Override arbiter (see "override arbiter" below). One look on top
+        # (night feeding / scene / storm), a timed lights-off underneath, and the
+        # base - what the light was doing before any of them - to return to.
+        self._look: str | None = None
+        self._scene: str | None = None    # which scene, when the look is a scene
+        self._base: tuple[str, list[int]] | None = None   # (mode, manual levels %)
+        self._restore_deferred = False    # base restore waiting for first state
+        self._republish_pending = False   # schedule write waiting for the base
         self._off_store = None
         self._off_unsub = None
-        self._off_prev: tuple[str, list[int]] | None = None
-        self.off_until = None
-        # Night-feeding override state (manual, red-only; schedule resumes on off).
+        self.off_until = None             # timed lights-off deadline, or None
         self._nf_store = None
-        self._nf_active = False
-        self._nf_prev: tuple[str, list[int]] | None = None
         # Transport: local HTTP (cloud-free) when an IP is supplied, else the
         # vendor cloud broker. Both feed the same on_message/on_connection_change.
         self.local = bool(local_ip)
@@ -279,6 +290,141 @@ class AipaiLightHub:
     def restart(self) -> None:
         self.client.restart()
 
+    # -- override arbiter --------------------------------------------------
+    #
+    # Several features take the light away from its normal behaviour for a
+    # while. Exactly one of them controls the output at any moment:
+    #
+    #   look - night feeding, a scene or a storm. On top. The latest one
+    #          replaces the one before it; there is never more than one.
+    #   hold - a timed lights-off. Sits under the look: a look shown during a
+    #          lights-off window gives way to dark again, not to the schedule.
+    #   base - what the light was doing before any of that: its schedule, or
+    #          manual levels. Captured once, when the first override starts,
+    #          and handed on unchanged when one override replaces another - so
+    #          however they are stacked or swapped, the light always ends up
+    #          back where it began.
+    #
+    # An explicit choice by the user (Control mode, a preset, the schedule
+    # designer) ends every override and becomes the new base.
+
+    @property
+    def owner(self) -> str:
+        """What controls the light's output right now (an ``OWNER_*`` value)."""
+        if self._look is not None:
+            return self._look
+        if self.off_until is not None:
+            return OWNER_LIGHTS_OFF
+        return OWNER_SCHEDULE if self.state.mode == "1" else OWNER_MANUAL
+
+    @property
+    def scene_name(self) -> str | None:
+        return self._scene if self._look == OWNER_SCENE else None
+
+    @property
+    def returns_to(self) -> str | None:
+        """What the light goes back to when the current override ends."""
+        if self._look is not None and self.off_until is not None:
+            return OWNER_LIGHTS_OFF
+        if self._base is None:
+            return None
+        return OWNER_SCHEDULE if self._base[0] == "1" else OWNER_MANUAL
+
+    def _capture_base(self) -> None:
+        """Remember what to return to - only if nothing has been taken over yet."""
+        if self._base is not None:
+            return
+        if self.has_state:
+            self._base = (self.state.mode or "1", list(self.state.road_val_pct))
+        else:
+            self._base = ("1", [])  # unknown: resume the schedule, levels as stored
+
+    def _write_manual(self, levels_pct: list[int]) -> None:
+        """Hold a fixed per-channel look in manual mode, in ONE saveconfig.
+
+        One atomic write is the reliable path: the device overrides live channel
+        writes while its schedule runs, and separate requests can land out of
+        order. The schedule curves are carried through untouched.
+        """
+        n = self.state.roads_real
+        vec = ([max(0, min(100, int(v))) for v in levels_pct] + [0] * n)[:n]
+        self.state.road_val_pct = vec
+        self.state.mode = "0"
+        self.client.save_config(build_saveconfig(self.state))
+        self.channels = [pct_to_cmd(vec[i]) for i in range(self.roads)]
+
+    def _write_dark(self) -> None:
+        if self.has_state:
+            self._write_manual([0] * self.state.roads_real)
+            return
+        # No state yet, so no saveconfig can be built - live zeros are the best
+        # available (they hold once the device is in manual mode).
+        for i in range(self.roads):
+            self.channels[i] = 0
+            self.client.set_channel(_road_code(i), 0)
+
+    def _drop_look(self) -> str | None:
+        """Forget the current look WITHOUT restoring anything - it is being
+        replaced, or the user took the light back. A running storm sees that it
+        no longer owns the light and stops by itself."""
+        look, self._look, self._scene = self._look, None, None
+        if look == OWNER_NIGHT_FEED and self._nf_store is not None:
+            self._nf_store.discard(self.serial)
+        return look
+
+    def _drop_hold(self) -> bool:
+        """Forget a timed lights-off without restoring anything."""
+        had = self.off_until is not None or self._off_unsub is not None
+        self._cancel_off_timer()
+        self.off_until = None
+        if self._off_store is not None:
+            self._off_store.discard(self.serial)
+        return had
+
+    def _restore_base(self) -> None:
+        """Hand the light back to whatever sits underneath the override that
+        just ended: dark if a lights-off window is still running, otherwise the
+        base (one saveconfig, carrying any schedule update that was waiting)."""
+        if self.off_until is not None:
+            self._write_dark()
+            return
+        base = self._base
+        if base is None:
+            return
+        if not self.has_state:
+            # Can't build a saveconfig yet; do it on the first readconfig.
+            self._restore_deferred = True
+            return
+        self._base = None
+        self._restore_deferred = False
+        mode, pct = base
+        self.state.mode = "1" if str(mode) == "1" else "0"
+        if pct:
+            n = self.state.roads_real
+            self.state.road_val_pct = (list(pct) + [0] * n)[:n]
+        if self.state.mode == "1":
+            self._fold_pending_curves()
+        _LOGGER.info("WRITE %s override ended -> back to %s", self.serial,
+                     "the schedule" if self.state.mode == "1" else "manual levels")
+        self.client.save_config(build_saveconfig(self.state))
+        self.channels = [
+            pct_to_cmd(self.state.road_val_pct[i]) for i in range(self.roads)
+        ]
+        # Pull fresh state so a resumed schedule's live levels catch up promptly.
+        self.request_refresh()
+
+    def _user_takes_over(self) -> None:
+        """An explicit mode / preset / schedule choice ends every override.
+        Nothing is restored - what the user just chose is the new base."""
+        if self._look is None and self._base is None and self.off_until is None:
+            return
+        look = self._drop_look()
+        held = self._drop_hold()
+        self._base = None
+        self._restore_deferred = False
+        _LOGGER.info("%s: user took control - ended %s", self.serial,
+                     look or (OWNER_LIGHTS_OFF if held else "override"))
+
     # -- timed lights-off --------------------------------------------------
 
     def attach_off_store(self, store) -> None:  # noqa: ANN001
@@ -287,20 +433,18 @@ class AipaiLightHub:
     async def async_lights_off(self, revert_at, *, persist: bool = True) -> None:
         """Turn the tank off now and schedule its return at ``revert_at``.
 
-        Captures what to restore first: if the light was on its schedule
-        (mode 1) it resumes the schedule on revert; if it was manual, its levels
-        come back. Persisted so a restart re-arms or reverts (see off_store).
+        Ends any night feed, scene or storm (lights-off is the newer request)
+        and holds the tank dark. On the deadline the light returns to its base:
+        the schedule if it was following one, its manual levels otherwise.
+        Calling it again while already off just moves the deadline. Persisted
+        so a restart re-arms or reverts (see off_store).
         """
         from datetime import datetime
 
-        prev_mode = self.state.mode if self.has_state else "1"
-        prev_pct = [cmd_to_pct(c) for c in self.channels[: self.roads]]
-        self._off_prev = (prev_mode, prev_pct)
-
+        self._drop_look()
+        self._capture_base()
         self._cancel_off_timer()
-        self.turn_all_off()
-        if self.has_state and self.state.mode != "0":
-            self.set_mode("0")  # hold off; don't let the schedule re-light it
+        self._write_dark()
 
         self.off_until = revert_at
         self._off_unsub = async_track_point_in_time(
@@ -308,41 +452,49 @@ class AipaiLightHub:
         )
         if persist and self._off_store is not None:
             iso = revert_at.isoformat() if isinstance(revert_at, datetime) else str(revert_at)
-            await self._off_store.async_set(self.serial, iso, prev_mode, prev_pct)
+            await self._off_store.async_set(self.serial, iso, *self._base)
         _LOGGER.info("Lights off for %s until %s", self.serial, self.off_until)
         self._notify()
 
     async def async_cancel_off(self, *, revert: bool = True) -> None:
-        """Cancel a pending timed-off; by default restore the tank now."""
-        self._cancel_off_timer()
-        prev = self._off_prev
-        self.off_until = None
-        self._off_prev = None
-        if self._off_store is not None:
-            await self._off_store.async_clear(self.serial)
-        if revert and prev is not None:
-            self._apply_revert(*prev)
+        """Cancel a pending timed-off; by default restore the tank now.
+
+        If a night feed or scene is showing on top, it stays - the lights-off
+        underneath it is simply gone, so it will return to the base when it ends.
+        """
+        if not self._drop_hold():
+            return
+        if self._look is None:
+            if revert:
+                self._restore_base()
+            else:
+                self._base = None
         self._notify()
 
-    async def async_restore_off(self, entry: dict) -> None:
-        """On startup, re-arm or immediately revert a persisted timed-off."""
+    async def async_restore_off(self, entry: dict, *, covered: bool = False) -> None:
+        """On startup, re-arm or immediately revert a persisted timed-off.
+
+        ``covered`` means a night feed was showing on top of it when HA went
+        down - the device still holds that look, so nothing is written here.
+        """
         try:
             revert_at = dt_util.parse_datetime(entry["revert_at"])
         except (KeyError, TypeError):
             revert_at = None
-        prev_mode = entry.get("prev_mode", "1")
-        prev_pct = entry.get("prev_pct", [])
-        self._off_prev = (prev_mode, prev_pct)
+        self._base = (str(entry.get("prev_mode", "1")), list(entry.get("prev_pct", [])))
         if revert_at is None or revert_at <= dt_util.utcnow():
-            # Deadline already passed while HA was down - bring the tank back.
+            # Deadline already passed while HA was down - bring the tank back
+            # (as soon as the light's state is known).
             _LOGGER.info("Timed-off for %s already expired; restoring", self.serial)
-            self._apply_revert(prev_mode, prev_pct)
             if self._off_store is not None:
-                await self._off_store.async_clear(self.serial)
+                self._off_store.discard(self.serial)
+            if not covered:
+                self._restore_base()
             return
         # Still within the window - hold off and re-arm for the remainder.
         self.off_until = revert_at
-        self.turn_all_off()
+        if not covered:
+            self._write_dark()
         self._off_unsub = async_track_point_in_time(
             self.hass, self._on_off_expired, revert_at
         )
@@ -357,24 +509,7 @@ class AipaiLightHub:
     @callback
     def _on_off_expired(self, _now) -> None:  # noqa: ANN001
         # @callback => runs in the event loop, so async_create_task is safe.
-        self.hass.async_create_task(self._async_off_expired())
-
-    async def _async_off_expired(self) -> None:
-        prev = self._off_prev or ("1", [])
-        self._off_unsub = None
-        self.off_until = None
-        self._off_prev = None
-        if self._off_store is not None:
-            await self._off_store.async_clear(self.serial)
-        self._apply_revert(*prev)
-        self._notify()
-
-    def _apply_revert(self, prev_mode: str, prev_pct: list[int]) -> None:
-        if self.has_state and str(prev_mode) == "1":
-            self.set_mode("1")  # resume the stored schedule
-        else:
-            for i, pct in enumerate(prev_pct[: self.roads]):
-                self.set_channel(i, pct_to_cmd(pct))
+        self.hass.async_create_task(self.async_cancel_off(revert=True))
 
     # -- night feeding -----------------------------------------------------
 
@@ -383,7 +518,7 @@ class AipaiLightHub:
 
     @property
     def is_night_feeding(self) -> bool:
-        return self._nf_active
+        return self._look == OWNER_NIGHT_FEED
 
     def red_channels(self) -> list[int]:
         """Channel indices whose label looks like red - the night-feeding default."""
@@ -405,54 +540,37 @@ class AipaiLightHub:
     ) -> bool:
         """Drop the light into manual mode showing only a dim red (one saveconfig).
 
-        Remembers the mode and levels in force beforehand so turning the switch
-        off restores them. The schedule curve (road_data) is preserved verbatim,
-        so switching off simply resumes it.
+        Replaces a scene or storm if one is showing. What the light was doing
+        before any override is remembered, so turning the switch off restores
+        it. The schedule curve (road_data) is preserved verbatim.
         """
         if not self.has_state:
             _LOGGER.warning("night feeding skipped for %s: no state read yet", self.serial)
             return False
 
-        prev_mode = self.state.mode
-        prev_pct = list(self.state.road_val_pct)
-        self._nf_prev = (prev_mode, prev_pct)
-
+        self._drop_look()
+        self._capture_base()
         vec = self._nf_vector(level, channels)
-        self.state.road_val_pct = vec
-        self.state.mode = "0"
         _LOGGER.info("WRITE %s night feeding ON (manual, levels=%s)", self.serial, vec[: self.roads])
-        self.client.save_config(build_saveconfig(self.state))
-        # Reflect the live look so entities/card update immediately.
-        self.channels = [pct_to_cmd(vec[i]) for i in range(self.roads)]
-        self._nf_active = True
+        self._write_manual(vec)
+        self._look = OWNER_NIGHT_FEED
         if persist and self._nf_store is not None:
-            await self._nf_store.async_set(self.serial, prev_mode, prev_pct)
+            await self._nf_store.async_set(self.serial, *self._base)
         self._notify()
         return True
 
     async def async_stop_night_feeding(self, *, persist: bool = True) -> bool:
-        """Restore the pre-feeding mode and levels (one saveconfig).
+        """End the night feed and hand the light back (one saveconfig).
 
         By default that means resuming the schedule; if the light was in manual
-        mode before feeding, its manual levels come back instead.
+        mode before, its manual levels come back; and if a timed lights-off is
+        still running underneath, the tank goes dark again until its deadline.
+        Does nothing when no night feed is showing.
         """
-        prev_mode, prev_pct = self._nf_prev or ("1", [])
-        if self.has_state:
-            self.state.mode = prev_mode
-            if prev_pct:
-                n = self.state.roads_real
-                self.state.road_val_pct = list(prev_pct) + [0] * (n - len(prev_pct))
-            _LOGGER.info("WRITE %s night feeding OFF -> mode %s", self.serial, prev_mode)
-            self.client.save_config(build_saveconfig(self.state))
-            self.channels = [
-                pct_to_cmd(self.state.road_val_pct[i]) for i in range(self.roads)
-            ]
-        self._nf_active = False
-        self._nf_prev = None
-        if persist and self._nf_store is not None:
-            await self._nf_store.async_clear(self.serial)
-        # Pull fresh state so a resumed schedule's live levels catch up promptly.
-        self.request_refresh()
+        if self._look != OWNER_NIGHT_FEED:
+            return False
+        self._drop_look()
+        self._restore_base()
         self._notify()
         return True
 
@@ -463,8 +581,8 @@ class AipaiLightHub:
         so nothing is written - we just remember what to restore and mark the
         switch on so the user can turn it off cleanly.
         """
-        self._nf_prev = (entry.get("prev_mode", "1"), entry.get("prev_pct", []))
-        self._nf_active = True
+        self._base = (str(entry.get("prev_mode", "1")), list(entry.get("prev_pct", [])))
+        self._look = OWNER_NIGHT_FEED
         _LOGGER.info("Re-adopted active night feeding for %s", self.serial)
         self._notify()
 
@@ -487,6 +605,7 @@ class AipaiLightHub:
 
         labels = self.labels[: self.roads]
         kind = preset.get("kind", "levels")
+        self._user_takes_over()  # a preset is the user's choice: ends any override
 
         if kind == "schedule":
             if not self.has_state:
@@ -515,7 +634,10 @@ class AipaiLightHub:
         if not self.has_state:
             _LOGGER.warning("set_mode skipped for %s: no state read yet", self.serial)
             return False
+        self._user_takes_over()  # picking a mode ends any override
         self.state.mode = "1" if str(mode) == "1" else "0"
+        if self.state.mode == "1":
+            self._fold_pending_curves()
         _LOGGER.debug("WRITE %s set_mode -> %s", self.serial, self.state.mode)
         self.client.save_config(build_saveconfig(self.state))
         self._notify()
@@ -545,6 +667,10 @@ class AipaiLightHub:
 
         `road_data` is a list of 24-value CSV strings, one per firmware road.
         Requires a prior readconfig so untouched fields are preserved.
+
+        Passing ``mode`` is an explicit choice of how the light should run, so
+        it ends any override (night feed, scene, storm, timed-off). Curves alone
+        can be written underneath an override without disturbing it.
         """
         if not self.has_state:
             _LOGGER.warning("apply_schedule skipped for %s: no state read yet", self.serial)
@@ -558,7 +684,10 @@ class AipaiLightHub:
         if close_hour is not None:
             self.state.close_hour = int(close_hour)
         if mode is not None:
+            self._user_takes_over()
             self.state.mode = "1" if str(mode) == "1" else "0"
+            if road_data is None and self.state.mode == "1":
+                self._fold_pending_curves()
         _LOGGER.debug(
             "WRITE %s apply_schedule mode=%s curves=%s (saveconfig forces power on)",
             self.serial, self.state.mode, "yes" if road_data is not None else "unchanged",
@@ -733,13 +862,9 @@ class AipaiLightHub:
         total = max(1, int(cfg.get("weeks", 4))) * 7
         return max(0, total - (dt_util.now().date() - started).days)
 
-    def _republish_schedule(self) -> None:
-        """Re-write the device curves for the current acclimation factor, without
-        disturbing a timed-off, a night-feed, or a manual look (schedule only)."""
-        if not self.has_state:
-            return
-        if self.off_until or self._nf_active or self.state.mode != "1":
-            return
+    def _composed_rows(self) -> list[str]:
+        """Today's full device curves (day + night light, moon- and
+        acclimation-scaled) as saveconfig rows."""
         from .schedule import curve_to_csv
 
         # Lock in the clean day layer BEFORE the first scaled write. Without a
@@ -751,9 +876,34 @@ class AipaiLightHub:
         if self.day_curves is None:
             self.day_curves = self._day_base()
             self._persist_day()
-
         rows = [curve_to_csv(c) for c in self._compose(self._day_base())]
-        self.apply_schedule(road_data=rows)  # mode unchanged
+        n = self.state.roads_real
+        return rows[:n] + [",".join(["0"] * 24)] * max(0, n - len(rows))
+
+    def _fold_pending_curves(self) -> None:
+        """If a schedule update was held back (see _republish_schedule), put
+        today's curves into state so the saveconfig about to be sent carries
+        them - the light resumes its schedule already up to date."""
+        if not self._republish_pending:
+            return
+        self._republish_pending = False
+        self.state.road_data = self._composed_rows()
+
+    def _republish_schedule(self) -> None:
+        """Re-write the device curves for today's acclimation factor and moon
+        level - but only while the light is actually following its schedule.
+
+        While an override owns the light (night feed, scene, storm, timed-off)
+        or the user has it in manual mode, the write is held back and marked
+        pending; it goes out with the saveconfig that returns the light to its
+        schedule, so nothing is lost and no override is disturbed."""
+        if not self.has_state:
+            return  # the first readconfig catches up
+        if self._look is not None or self.off_until is not None or self.state.mode != "1":
+            self._republish_pending = True
+            return
+        self._republish_pending = False
+        self.apply_schedule(road_data=self._composed_rows())  # mode unchanged
 
     async def async_start_acclimation(self, start_pct: int, weeks: int) -> bool:
         self.acclim = {
@@ -885,24 +1035,25 @@ class AipaiLightHub:
         if self.moon_sync:
             self._start_daily_tick()
 
-    def apply_scene(self, levels_pct: list[int]) -> bool:
+    def apply_scene(self, levels_pct: list[int], name: str = "scene") -> bool:
         """Show a fixed per-channel look now (manual mode, one saveconfig).
 
-        A utility scene (e.g. all-white for maintenance). One-way by design -
-        resume the schedule from the Control mode select when you're done. The
-        atomic manual write is the same reliable path the night-feed look uses.
+        A utility scene (e.g. all-white for maintenance). It replaces a night
+        feed or storm if one is showing, and stays until the user picks a
+        Control mode / preset or another override takes over. What the light was
+        doing before is remembered, so a night feed started from a scene still
+        returns to the schedule rather than to the scene.
         """
         if not self.has_state:
             _LOGGER.warning("apply_scene skipped for %s: no state read yet", self.serial)
             return False
-        n = self.state.roads_real
-        vec = [max(0, min(100, int(v))) for v in levels_pct][:n]
-        vec += [0] * (n - len(vec))
-        self.state.road_val_pct = vec
-        self.state.mode = "0"
-        _LOGGER.info("WRITE %s apply_scene (manual) levels=%s", self.serial, vec[: self.roads])
-        self.client.save_config(build_saveconfig(self.state))
-        self.channels = [pct_to_cmd(vec[i]) for i in range(self.roads)]
+        self._drop_look()
+        self._capture_base()
+        _LOGGER.info("WRITE %s apply_scene %s (manual) levels=%s",
+                     self.serial, name, list(levels_pct)[: self.roads])
+        self._write_manual(levels_pct)
+        self._look = OWNER_SCENE
+        self._scene = name
         self._notify()
         return True
 
@@ -921,62 +1072,82 @@ class AipaiLightHub:
     # -- storm / lightning effect -----------------------------------------
 
     async def async_run_storm(self, duration_s: int = 20) -> bool:
-        """Run a lightning storm for ``duration_s`` seconds, then resume the
-        schedule.
+        """Run a lightning storm for ``duration_s`` seconds, then hand the light
+        back.
 
         The device overrides live writes while its schedule runs, so the effect
-        briefly takes the light into manual mode at the *current* scheduled
-        brightness (no visible jump), flickers the white+blue channels on top,
-        and always restores scheduled mode in a finally - a crash can't strand
+        briefly takes the light into manual mode at its *current* brightness (no
+        visible jump), flickers the white+blue channels on top, and always
+        restores what the light was doing in a finally - a crash can't strand
         the tank in manual. Occasional use by design (each run is two saveconfigs).
+
+        A storm only starts when nothing else has the light (no night feed,
+        scene or timed-off). If one of those - or the user - takes the light
+        while it is running, the storm stops at once and restores nothing: the
+        light now belongs to whoever took it.
         """
         import asyncio
         import random
 
-        if self._storm_active or not self.has_state:
+        if not self.has_state:
             return False
-        if self._nf_active or self.off_until:
-            _LOGGER.debug("storm skipped for %s: feed/timed-off active", self.serial)
+        if self._look is not None or self.off_until is not None:
+            _LOGGER.debug("storm skipped for %s: %s has the light", self.serial, self.owner)
             return False
 
-        self._storm_active = True
-        prev_mode = self.state.mode or "1"
-        # Ambient = the schedule's current look, so entering manual doesn't jump.
-        composed = self._compose(self._day_base())
-        hour = dt_util.now().hour
-        ambient = [
-            composed[i][hour] if i < len(composed) and hour < len(composed[i]) else 0
-            for i in range(self.roads)
-        ]
+        self._capture_base()
+        self._look = OWNER_STORM
+        base_mode, base_pct = self._base
+        if base_mode == "1":
+            # Ambient = the schedule's current look, so entering manual doesn't jump.
+            composed = self._compose(self._day_base())
+            hour = dt_util.now().hour
+            ambient = [
+                composed[i][hour] if i < len(composed) and hour < len(composed[i]) else 0
+                for i in range(self.roads)
+            ]
+        else:
+            # Already in manual: flash over the levels it is holding.
+            ambient = [base_pct[i] if i < len(base_pct) else 0 for i in range(self.roads)]
         flash = sorted(set(self.blue_channels()) | set(self.white_channels()))
         if not flash:
             flash = list(range(self.roads))
         _LOGGER.info("Storm on %s for %ss (flash channels %s)", self.serial, duration_s, flash)
+
+        def mine() -> bool:
+            return self._look == OWNER_STORM
+
         try:
             # Enter manual at the ambient look (road_data/schedule untouched).
-            self.state.road_val_pct = list(ambient) + [0] * (self.state.roads_real - len(ambient))
-            self.state.mode = "0"
-            self.client.save_config(build_saveconfig(self.state))
+            self._write_manual(ambient)
+            self._notify()
             await asyncio.sleep(0.6)  # let the mode change land before flashing
 
             end = time.monotonic() + max(2, int(duration_s))
-            while time.monotonic() < end:
+            while mine() and time.monotonic() < end:
                 # One strike = a short burst of 1-3 quick flickers.
                 for _ in range(random.randint(1, 3)):
                     for i in flash:
                         self.client.set_channel(_road_code(i), pct_to_cmd(100))
                     await asyncio.sleep(random.uniform(0.06, 0.16))
+                    if not mine():
+                        break
                     for i in flash:
                         self.client.set_channel(_road_code(i), pct_to_cmd(ambient[i]))
                     await asyncio.sleep(random.uniform(0.05, 0.14))
+                    if not mine():
+                        break
                 # Quiet gap until the next strike.
-                await asyncio.sleep(random.uniform(0.8, 3.5))
+                if mine():
+                    await asyncio.sleep(random.uniform(0.8, 3.5))
         finally:
-            self.state.mode = prev_mode
-            self.client.save_config(build_saveconfig(self.state))
-            self._storm_active = False
+            if mine():
+                self._drop_look()
+                self._restore_base()
+                _LOGGER.info("Storm on %s finished - light handed back", self.serial)
+            else:
+                _LOGGER.info("Storm on %s stopped - %s took the light", self.serial, self.owner)
             self._notify()
-            _LOGGER.info("Storm on %s finished - schedule resumed", self.serial)
         return True
 
     # -- preview / save / discard -----------------------------------------
@@ -1009,6 +1180,8 @@ class AipaiLightHub:
             return False
         _LOGGER.debug("WRITE %s apply_points (preview) %d points -> AUTO mode",
                       self.serial, len(points))
+        self._user_takes_over()
+        self._republish_pending = False  # this write carries today's curves
         # These points ARE the daytime layer (the editor edits the day layer, not
         # the composed curves). Capture it clean, then write day + night light so
         # editing the day schedule keeps the night light instead of wiping it.
@@ -1029,6 +1202,7 @@ class AipaiLightHub:
         norm = normalise_snapshot(snapshot)
         _LOGGER.debug("WRITE %s restore_snapshot (discard) -> mode=%s",
                       self.serial, norm["mode"] or "unchanged")
+        self._user_takes_over()
         rows = [",".join(str(v) for v in row) for row in norm["road_data"]]
         ok = self.apply_schedule(
             road_data=rows or None, mode=norm["mode"] or None
@@ -1114,9 +1288,15 @@ class AipaiLightHub:
             if first:
                 # We now know the device's timezone: sync its clock immediately.
                 self.auto_sync_clock()
-                # Catch the acclimation ramp / moon level up to today after a restart.
+                # Catch the acclimation ramp / moon level up to today after a restart
+                # (held back as pending if an override still has the light).
                 if self.acclim is not None or self.moon_sync:
                     self._republish_schedule()
+                # A timed-off that expired while HA was down: restore now that a
+                # saveconfig can be built (carries any pending curves with it).
+                if self._restore_deferred:
+                    self._restore_base()
+                    self._notify()
             elif self._resync_on_state:
                 # The light just reconnected (e.g. after losing power). Its clock
                 # may have reset, so correct it now that its timezone is known.

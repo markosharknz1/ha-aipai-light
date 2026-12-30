@@ -62,5 +62,37 @@
         }
       }
     }
+  },
+  "entity": {
+    "sensor": {
+      "controlled_by": {
+        "name": "Controlled by",
+        "state": {
+          "schedule": "Schedule",
+          "manual": "Manual",
+          "night_feeding": "Night feeding",
+          "scene": "Scene",
+          "storm": "Lightning storm",
+          "lights_off": "Lights off"
+        },
+        "state_attributes": {
+          "returns_to": {
+            "name": "Returns to",
+            "state": {
+              "schedule": "Schedule",
+              "manual": "Manual",
+              "lights_off": "Lights off"
+            }
+          },
+          "scene": {
+            "name": "Scene",
+            "state": {
+              "maintenance": "Maintenance light",
+              "viewing": "Viewing / photo"
+            }
+          }
+        }
+      }
+    }
   }
 }
