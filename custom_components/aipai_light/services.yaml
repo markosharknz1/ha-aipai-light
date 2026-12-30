@@ -535,3 +535,98 @@ storm:
           min: 2
           max: 300
           unit_of_measurement: s
+
+night_feeding:
+  name: Night feeding
+  description: >-
+    Turn the dim red night-feeding look on or off - the same as the Night
+    feeding switch, but for one, several or all lights in one call. The level
+    and channels come from each light's Configure settings.
+  fields:
+    serial:
+      name: Serial
+      description: One serial, a list of serials, or omit for every light.
+      example: "12345678"
+      selector:
+        text:
+    enable:
+      name: On
+      description: True to start night feeding, false to end it.
+      required: true
+      selector:
+        boolean:
+
+scene:
+  name: Scene
+  description: >-
+    Show a scene (Maintenance light or Viewing / photo), or end the one that is
+    showing. The light hands itself back after its "Scene auto-return" time.
+  fields:
+    serial:
+      name: Serial
+      description: One serial, a list of serials, or omit for every light.
+      example: "12345678"
+      selector:
+        text:
+    scene:
+      name: Scene
+      description: maintenance, viewing, or end to hand the light back now.
+      required: true
+      selector:
+        select:
+          options:
+            - maintenance
+            - viewing
+            - end
+    minutes:
+      name: Return after (minutes)
+      description: >-
+        Override the light's own auto-return time for this call. 0 = stay until
+        changed.
+      selector:
+        number:
+          min: 0
+          max: 720
+          unit_of_measurement: min
+
+moon_sync:
+  name: Moon sync
+  description: Turn moon sync on or off - the same as the Moon sync switch.
+  fields:
+    serial:
+      name: Serial
+      description: One serial, a list of serials, or omit for every light.
+      example: "12345678"
+      selector:
+        text:
+    enable:
+      name: On
+      required: true
+      selector:
+        boolean:
+
+reapply_schedule:
+  name: Re-apply schedule
+  description: >-
+    Write the schedule Home Assistant last wrote back to the light. Use it when
+    "Schedule out of sync" is on and the change was not wanted.
+  fields:
+    serial:
+      name: Serial
+      description: One serial, a list of serials, or omit for every light.
+      example: "12345678"
+      selector:
+        text:
+
+accept_schedule:
+  name: Keep light's schedule
+  description: >-
+    Accept the schedule that is on the light now as the one Home Assistant
+    tracks and the designer edits.
+  fields:
+    serial:
+      name: Serial
+      description: One serial, a list of serials, or omit for every light.
+      example: "12345678"
+      selector:
+        text:

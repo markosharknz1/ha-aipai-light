@@ -30,6 +30,7 @@ CONF_DROPOUT_DEBOUNCE = "dropout_debounce"
 CONF_ACCLIM_START = "acclim_start_pct"
 CONF_ACCLIM_WEEKS = "acclim_weeks"
 CONF_MOON_FLOOR = "moon_floor"
+CONF_SCENE_RETURN = "scene_return_minutes"
 
 DEFAULT_POLL_INTERVAL = 45  # seconds
 # Night-feeding default: a dim red so corals stay closed but you can see the tank.
@@ -43,6 +44,10 @@ DEFAULT_ACCLIM_START = 40  # percent
 DEFAULT_ACCLIM_WEEKS = 4
 # Moon sync: the new-moon floor level (% of the night light) under the lunar ramp.
 DEFAULT_MOON_FLOOR = 0
+# Scenes (Maintenance light, Viewing / photo) hand the light back by themselves
+# after this many minutes, so a forgotten scene can't run all night. 0 = stay
+# until the user changes it.
+DEFAULT_SCENE_RETURN = 30
 
 # What currently controls a light's output (hub.owner). Exactly one applies:
 # a "look" (night feeding / a scene / a storm) sits on top, a timed lights-off
@@ -54,6 +59,11 @@ OWNER_NIGHT_FEED = "night_feeding"
 OWNER_SCENE = "scene"
 OWNER_STORM = "storm"
 OWNER_LIGHTS_OFF = "lights_off"
+# The built-in scenes (button unique_id suffix scene_<name>, service `scene`).
+SCENE_MAINTENANCE = "maintenance"
+SCENE_VIEWING = "viewing"
+SCENES = [SCENE_MAINTENANCE, SCENE_VIEWING]
+
 OWNERS = [
     OWNER_SCHEDULE, OWNER_MANUAL, OWNER_NIGHT_FEED,
     OWNER_SCENE, OWNER_STORM, OWNER_LIGHTS_OFF,

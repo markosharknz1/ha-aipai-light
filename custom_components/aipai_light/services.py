@@ -11,7 +11,17 @@ from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
-from .const import DOMAIN
+from .const import (
+    CONF_MOON_FLOOR,
+    CONF_NIGHT_FEED_CHANNELS,
+    CONF_NIGHT_FEED_LEVEL,
+    CONF_SCENE_RETURN,
+    DEFAULT_MOON_FLOOR,
+    DEFAULT_NIGHT_FEED_LEVEL,
+    DEFAULT_SCENE_RETURN,
+    DOMAIN,
+    SCENES,
+)
 from .dashboard import build_core, build_mushroom, group_tanks
 from .hub import AipaiLightHub
 from .protocol import cmd_to_pct
@@ -48,6 +58,11 @@ SERVICE_IMPORT_CONFIG = "import_config"
 SERVICE_LIGHTS_OFF = "lights_off"
 SERVICE_CANCEL_LIGHTS_OFF = "cancel_lights_off"
 SERVICE_STORM = "storm"
+SERVICE_NIGHT_FEEDING = "night_feeding"
+SERVICE_SCENE = "scene"
+SERVICE_MOON_SYNC = "moon_sync"
+SERVICE_REAPPLY_SCHEDULE = "reapply_schedule"
+SERVICE_ACCEPT_SCHEDULE = "accept_schedule"
 
 _SERIAL = vol.Optional("serial")
 # A serial may be one value, a list of values, or omitted (= all lights).
@@ -141,6 +156,16 @@ _STORM_SCHEMA = vol.Schema({
     vol.Optional("duration"): vol.All(vol.Coerce(int), vol.Range(min=2, max=300)),
 })
 
+# The same things the per-light switches and buttons do, addressed by serial -
+# so one call (or the card) can drive every light on a tank at once.
+_ENABLE_SCHEMA = vol.Schema({_SERIAL: _SERIAL_VALUE, vol.Required("enable"): cv.boolean})
+_SCENE_SCHEMA = vol.Schema({
+    _SERIAL: _SERIAL_VALUE,
+    vol.Required("scene"): vol.In(SCENES + ["end"]),
+    # Override the light's own "Scene auto-return" for this call (0 = stay).
+    vol.Optional("minutes"): vol.All(vol.Coerce(int), vol.Range(min=0, max=720)),
+})
+
 _SLOT = vol.All(vol.Coerce(int), vol.Range(min=1, max=3))   # 1-based for humans
 
 _SAVE_SLOT_SCHEMA = vol.Schema({
@@ -179,6 +204,16 @@ def _hour_of(value: Any) -> int:
     if ":" in s:
         return int(s.split(":", 1)[0])
     return int(float(s))
+
+
+def _options(hass: HomeAssistant, hub: AipaiLightHub) -> dict[str, Any]:
+    """The config-entry options of the light a hub belongs to (its per-light
+    settings from Configure)."""
+    for entry_id, candidate in hass.data.get(DOMAIN, {}).items():
+        if candidate is hub:
+            entry = hass.config_entries.async_get_entry(entry_id)
+            return dict(entry.options) if entry else {}
+    return {}
 
 
 def _light_hubs(hass: HomeAssistant, serial: str | list[str] | None) -> list[AipaiLightHub]:
@@ -576,6 +611,52 @@ def async_register_services(hass: HomeAssistant) -> None:
                 hub.async_run_storm(duration), name=f"aipai_storm_{hub.serial}"
             )
 
+    async def handle_night_feeding(call: ServiceCall) -> None:
+        for hub in _light_hubs(hass, call.data.get("serial")):
+            if call.data["enable"]:
+                opts = _options(hass, hub)
+                await hub.async_start_night_feeding(
+                    int(opts.get(CONF_NIGHT_FEED_LEVEL, DEFAULT_NIGHT_FEED_LEVEL)),
+                    opts.get(CONF_NIGHT_FEED_CHANNELS) or None,
+                )
+            else:
+                await hub.async_stop_night_feeding()
+
+    async def handle_scene(call: ServiceCall) -> None:
+        scene = call.data["scene"]
+        for hub in _light_hubs(hass, call.data.get("serial")):
+            if scene == "end":
+                await hub.async_end_scene()
+                continue
+            minutes = call.data.get("minutes")
+            if minutes is None:
+                minutes = _options(hass, hub).get(CONF_SCENE_RETURN, DEFAULT_SCENE_RETURN)
+            hub.apply_scene(hub.scene_levels(scene), scene, int(minutes))
+
+    async def handle_moon_sync(call: ServiceCall) -> None:
+        for hub in _light_hubs(hass, call.data.get("serial")):
+            if call.data["enable"]:
+                floor = int(_options(hass, hub).get(CONF_MOON_FLOOR, DEFAULT_MOON_FLOOR))
+                await hub.async_set_moon_sync(True, floor)
+            else:
+                await hub.async_set_moon_sync(False)
+
+    async def handle_reapply_schedule(call: ServiceCall) -> None:
+        for hub in _light_hubs(hass, call.data.get("serial")):
+            await hub.async_reapply_schedule()
+
+    async def handle_accept_schedule(call: ServiceCall) -> None:
+        for hub in _light_hubs(hass, call.data.get("serial")):
+            await hub.async_accept_schedule()
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_NIGHT_FEEDING, handle_night_feeding, _ENABLE_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_SCENE, handle_scene, _SCENE_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_MOON_SYNC, handle_moon_sync, _ENABLE_SCHEMA)
+    hass.services.async_register(
+        DOMAIN, SERVICE_REAPPLY_SCHEDULE, handle_reapply_schedule, _COMMIT_SCHEMA)
+    hass.services.async_register(
+        DOMAIN, SERVICE_ACCEPT_SCHEDULE, handle_accept_schedule, _COMMIT_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_STORM, handle_storm, _STORM_SCHEMA)
     hass.services.async_register(
         DOMAIN, SERVICE_LIGHTS_OFF, handle_lights_off, _LIGHTS_OFF_SCHEMA)

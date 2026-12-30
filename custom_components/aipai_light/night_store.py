@@ -36,6 +36,10 @@ class NightStore:
         self._ip: dict[str, str] = {}   # last-known LAN IP per serial (local mode)
         self._acclim: dict[str, dict[str, Any]] = {}  # active acclimation ramp per serial
         self._moon: dict[str, dict[str, Any]] = {}    # moon-sync {sync, floor} per serial
+        # The curves last written to each light (or adopted from it) - what its
+        # stored schedule is compared against to spot a change from outside.
+        self._expected: dict[str, list[list[int]]] = {}
+        self._hass = hass
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
@@ -44,11 +48,13 @@ class NightStore:
         self._ip = data.get("ip", {})
         self._acclim = data.get("acclim", {})
         self._moon = data.get("moon", {})
+        self._expected = data.get("expected", {})
 
     async def _async_write(self) -> None:
         await self._store.async_save(
             {"night": self._night, "day": self._day, "ip": self._ip,
-             "acclim": self._acclim, "moon": self._moon}
+             "acclim": self._acclim, "moon": self._moon,
+             "expected": self._expected}
         )
 
     def get_night(self, serial: str) -> dict[str, Any] | None:
@@ -86,6 +92,16 @@ class NightStore:
     async def async_set_moon(self, serial: str, config: dict[str, Any]) -> None:
         self._moon[str(serial)] = dict(config)
         await self._async_write()
+
+    def get_expected(self, serial: str) -> list[list[int]] | None:
+        return self._expected.get(str(serial))
+
+    def put_expected(self, serial: str, curves: list[list[int]]) -> None:
+        """Remember the curves now (in memory) and save in the background."""
+        new = [list(c) for c in curves]
+        if self._expected.get(str(serial)) != new:
+            self._expected[str(serial)] = new
+            self._hass.async_create_task(self._async_write())
 
     def get_ip(self, serial: str) -> str | None:
         return self._ip.get(str(serial))

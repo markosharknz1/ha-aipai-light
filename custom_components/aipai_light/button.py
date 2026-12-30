@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .const import CONF_SCENE_RETURN, DEFAULT_SCENE_RETURN, DOMAIN
 from .hub import AipaiLightHub
 
 
@@ -21,9 +21,12 @@ async def async_setup_entry(
             AipaiPersistButton(hub),
             AipaiRestartButton(hub),
             AipaiRefreshButton(hub),
-            AipaiMaintenanceSceneButton(hub),
-            AipaiViewingSceneButton(hub),
-            AipaiStormButton(hub),
+            AipaiReapplyScheduleButton(hub),
+            AipaiAcceptScheduleButton(hub),
+            AipaiMaintenanceSceneButton(hub, entry),
+            AipaiViewingSceneButton(hub, entry),
+            AipaiEndSceneButton(hub, entry),
+            AipaiStormButton(hub, entry),
         ])
         return
     from .experimental import ExperimentalDeviceHub
@@ -86,16 +89,48 @@ class AipaiRefreshButton(_AipaiButtonBase):
         self._hub.request_refresh()
 
 
+class AipaiReapplyScheduleButton(_AipaiButtonBase):
+    """Put the schedule Home Assistant last wrote back on the light - the fix
+    when "Schedule out of sync" is on and the change was not wanted."""
+
+    _attr_name = "Re-apply schedule"
+    _attr_icon = "mdi:calendar-sync"
+
+    def __init__(self, hub: AipaiLightHub) -> None:
+        super().__init__(hub)
+        self._attr_unique_id = f"{hub.serial}_schedule_reapply"
+
+    async def async_press(self) -> None:
+        await self._hub.async_reapply_schedule()
+
+
+class AipaiAcceptScheduleButton(_AipaiButtonBase):
+    """Accept the schedule that is on the light now as the one Home Assistant
+    tracks - for when it was changed on purpose from outside."""
+
+    _attr_name = "Keep light's schedule"
+    _attr_icon = "mdi:calendar-check"
+
+    def __init__(self, hub: AipaiLightHub) -> None:
+        super().__init__(hub)
+        self._attr_unique_id = f"{hub.serial}_schedule_accept"
+
+    async def async_press(self) -> None:
+        await self._hub.async_accept_schedule()
+
+
 class _AipaiSceneButton(ButtonEntity):
     """Base for the user-facing scene buttons (shown on the dashboard, not under
-    diagnostics). Each sets a fixed look in manual mode; resume the schedule from
-    the Control mode select afterwards."""
+    diagnostics). Each sets a fixed look in manual mode and hands the light back
+    by itself after the "Scene auto-return" time set under Configure (or when
+    End scene is pressed)."""
 
     _attr_should_poll = False
     _attr_has_entity_name = True
 
-    def __init__(self, hub: AipaiLightHub) -> None:
+    def __init__(self, hub: AipaiLightHub, entry: ConfigEntry) -> None:
         self._hub = hub
+        self._entry = entry
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, hub.serial)})
         hub.register_entity(self)
 
@@ -109,7 +144,8 @@ class _AipaiSceneButton(ButtonEntity):
         raise NotImplementedError
 
     async def async_press(self) -> None:
-        self._hub.apply_scene(self._levels(), self._scene)
+        minutes = int(self._entry.options.get(CONF_SCENE_RETURN, DEFAULT_SCENE_RETURN))
+        self._hub.apply_scene(self._levels(), self._scene, minutes)
 
 
 class AipaiMaintenanceSceneButton(_AipaiSceneButton):
@@ -119,12 +155,12 @@ class AipaiMaintenanceSceneButton(_AipaiSceneButton):
     _attr_icon = "mdi:wrench"
     _scene = "maintenance"
 
-    def __init__(self, hub: AipaiLightHub) -> None:
-        super().__init__(hub)
+    def __init__(self, hub: AipaiLightHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry)
         self._attr_unique_id = f"{hub.serial}_scene_maintenance"
 
     def _levels(self) -> list[int]:
-        return [100] * self._hub.roads
+        return self._hub.scene_levels(self._scene)
 
 
 class AipaiViewingSceneButton(_AipaiSceneButton):
@@ -135,15 +171,31 @@ class AipaiViewingSceneButton(_AipaiSceneButton):
     _attr_icon = "mdi:camera"
     _scene = "viewing"
 
-    def __init__(self, hub: AipaiLightHub) -> None:
-        super().__init__(hub)
+    def __init__(self, hub: AipaiLightHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry)
         self._attr_unique_id = f"{hub.serial}_scene_viewing"
 
     def _levels(self) -> list[int]:
-        from .presets import channel_weight
+        return self._hub.scene_levels(self._scene)
 
-        labels = self._hub.labels[: self._hub.roads]
-        return [round(100 * channel_weight(lab)) for lab in labels]
+
+class AipaiEndSceneButton(_AipaiSceneButton):
+    """Hand the light back from a scene now, without waiting for its timer:
+    to the schedule, the manual levels it had, or dark if a timed lights-off is
+    still running. Does nothing when no scene is showing."""
+
+    _attr_name = "End scene"
+    _attr_icon = "mdi:restore"
+
+    def __init__(self, hub: AipaiLightHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry)
+        self._attr_unique_id = f"{hub.serial}_scene_end"
+
+    def _levels(self) -> list[int]:  # unused; async_press is overridden
+        return []
+
+    async def async_press(self) -> None:
+        await self._hub.async_end_scene()
 
 
 class AipaiStormButton(_AipaiSceneButton):
@@ -152,8 +204,8 @@ class AipaiStormButton(_AipaiSceneButton):
     _attr_name = "Lightning storm"
     _attr_icon = "mdi:weather-lightning"
 
-    def __init__(self, hub: AipaiLightHub) -> None:
-        super().__init__(hub)
+    def __init__(self, hub: AipaiLightHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry)
         self._attr_unique_id = f"{hub.serial}_storm"
 
     def _levels(self) -> list[int]:  # unused; async_press is overridden

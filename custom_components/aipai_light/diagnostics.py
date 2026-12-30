@@ -47,6 +47,7 @@ async def async_get_config_entry_diagnostics(
             "channels": list(getattr(hub, "channels", []) or []),
             "off_until": hub.off_until.isoformat() if getattr(hub, "off_until", None) else None,
             "controlled_by": getattr(hub, "owner", None),
+            "schedule_drift": getattr(hub, "schedule_drift", None),
             "returns_to": getattr(hub, "returns_to", None),
             "moon": getattr(hub, "moon", None),
             "last_command": getattr(hub, "last_ack", None),

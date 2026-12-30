@@ -104,6 +104,34 @@ function pointsToKeyframes(points) {
   return idx.map((i) => ({ h: span[i].h, ch: [...span[i].ch] }));
 }
 
+// "21:30" from an ISO timestamp, in the viewer's own locale and timezone.
+function clockOf(iso) {
+  const d = new Date(iso);
+  return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+const SCENE_NAMES = { maintenance: "Maintenance light", viewing: "Viewing / photo" };
+
+// One line saying what a light is doing, from the backend's status block
+// (owner / scene / timers / acclimation). Falls back to the plain mode for a
+// backend too old to send one.
+function statusText(light) {
+  const s = light.status;
+  if (!s) return light.mode === "1" ? "Scheduled" : "Manual";
+  let txt;
+  if (s.owner === "night_feeding") txt = "Night feeding";
+  else if (s.owner === "scene") {
+    txt = (SCENE_NAMES[s.scene] || "Scene") + (s.scene_until ? ` until ${clockOf(s.scene_until)}` : "");
+  } else if (s.owner === "storm") txt = "Lightning storm";
+  else if (s.owner === "lights_off") {
+    txt = "Lights off" + (s.off_until ? ` until ${clockOf(s.off_until)}` : "");
+  } else txt = s.owner === "manual" ? "Manual" : "Scheduled";
+  // A look showing over a lights-off window: say what comes after it.
+  if (s.owner !== "lights_off" && s.off_until) txt += `, then dark until ${clockOf(s.off_until)}`;
+  if (s.acclimation != null) txt += ` · Acclimating ${s.acclimation}%`;
+  return txt;
+}
+
 class AipaiReefCard extends HTMLElement {
   constructor() {
     super();
@@ -178,6 +206,7 @@ class AipaiReefCard extends HTMLElement {
         moon: a.moon || {},
         mode: a.mode,
         temperature: a.temperature,
+        status: a.aipai_status || null,   // owner / scene / timers / drift (0.18+)
       };
       out.push(light);
       // Remember it so it stays visible if it later drops offline.
@@ -418,6 +447,7 @@ class AipaiReefCard extends HTMLElement {
         </div>
         <div class="axis"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
         ${visible.map((l) => this._lightRow(l, sheeting)).join("")}
+        ${this._quickRow(lights)}
         <div class="ftr">
           <span class="btn" data-act="sched">EDIT SCHEDULE</span>
           <span class="btn" data-act="night">NIGHT LIGHT</span>
@@ -440,12 +470,56 @@ class AipaiReefCard extends HTMLElement {
     const cls = sheeting ? " affected" : "";
     const tag = sheeting ? `<span class="rtag">will change</span>` : "";
     const t = typeof l.temperature === "number" ? ` · ${l.temperature} °C` : "";
-    const modeTxt = l.mode === "1" ? "Scheduled" : "Manual";
+    const drift = l.status && Array.isArray(l.status.drift) ? l.status.drift : null;
     return `<div class="lite${cls}">
       <div class="literow">
         <div class="ttl"><div class="n sm">${this._esc(title)}${tag}</div>
-          <div class="s">${modeTxt}${t}</div></div>
-      </div></div>`;
+          <div class="s">${this._esc(statusText(l))}${t}</div></div>
+      </div>
+      ${drift ? `<div class="drift">⚠ The schedule on this light no longer matches Home Assistant's${
+        drift.length ? ` (${this._esc(drift.join(", "))})` : ""}
+        <span class="sp">
+          <span class="b" data-drift="reapply" data-serial="${this._esc(l.serial)}">Re-apply</span>
+          <span class="b ghost" data-drift="accept" data-serial="${this._esc(l.serial)}">Keep light's</span>
+        </span></div>` : ""}
+    </div>`;
+  }
+
+  // One-tap overrides for every light on the card: night feed, the two scenes
+  // and a storm. A highlighted button is showing now - tap it again to end it.
+  // Hidden with `quick_actions: false`, and for a backend that doesn't report
+  // status (there is nothing to drive it with).
+  _quickRow(lights) {
+    if (this._config.quick_actions === false) return "";
+    if (!lights.some((l) => l.status)) return "";
+    const st = lights.map((l) => l.status || {});
+    const on = (test) => (st.some(test) ? " on" : "");
+    return `<div class="ftr quick">
+      <span class="btn${on((x) => x.owner === "night_feeding")}" data-quick="feed">NIGHT FEED</span>
+      <span class="btn${on((x) => x.owner === "scene" && x.scene === "maintenance")}" data-quick="maintenance">MAINTENANCE</span>
+      <span class="btn${on((x) => x.owner === "scene" && x.scene === "viewing")}" data-quick="viewing">VIEWING</span>
+      <span class="btn${on((x) => x.owner === "storm")}" data-quick="storm">STORM</span>
+    </div>`;
+  }
+
+  _onQuick(what) {
+    const lights = this._lights();
+    const serial = this._serials(lights);
+    if (!serial.length) return;
+    const st = lights.map((l) => l.status || {});
+    if (what === "feed") {
+      const on = st.some((x) => x.owner === "night_feeding");
+      this._call("night_feeding", { serial, enable: !on });
+    } else if (what === "storm") {
+      if (!st.some((x) => x.owner === "storm")) this._call("storm", { serial });
+    } else {
+      const on = st.some((x) => x.owner === "scene" && x.scene === what);
+      this._call("scene", { serial, scene: on ? "end" : what });
+    }
+  }
+
+  _onDrift(which, serial) {
+    this._call(which === "reapply" ? "reapply_schedule" : "accept_schedule", { serial: [serial] });
   }
 
   _unsavedBar() {
@@ -582,6 +656,8 @@ class AipaiReefCard extends HTMLElement {
 
     $$("[data-act]").forEach((b) => b.onclick = () => this._onAct(b.dataset.act));
     $$("[data-commit]").forEach((b) => b.onclick = () => this._onCommit(b.dataset.commit));
+    $$("[data-quick]").forEach((b) => b.onclick = () => this._onQuick(b.dataset.quick));
+    $$("[data-drift]").forEach((b) => b.onclick = () => this._onDrift(b.dataset.drift, b.dataset.serial));
     $$("[data-slot]").forEach((c) => c.onclick = () => this._onSlot(+c.dataset.slot));
     $$("[data-saveslot]").forEach((c) => c.onclick = () => this._onSaveSlot(c.dataset.saveslot));
 
@@ -1097,6 +1173,17 @@ class AipaiReefCard extends HTMLElement {
       .unsaved .b { cursor: pointer; border-radius: 999px; padding: 4px 12px; font-size: .76rem; font-weight: 600; }
       .unsaved .b.save2 { background: var(--primary); color: #fff; }
       .unsaved .b.discard { border: 1px solid var(--secondary-text-color); }
+      .ftr.quick { gap: 8px; }
+      .ftr.quick .btn { border: 1px solid var(--divider-color); border-radius: 999px;
+        padding: 4px 11px; }
+      .ftr.quick .btn.on { background: var(--primary); border-color: var(--primary); color: #fff; }
+      .drift { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: .78rem;
+        background: rgba(255,170,0,.15); border-radius: 8px; padding: 7px 10px; margin: 0 0 8px; }
+      .drift .sp { margin-left: auto; display: flex; gap: 8px; }
+      .drift .b { cursor: pointer; border-radius: 999px; padding: 3px 11px; font-size: .74rem;
+        font-weight: 600; background: var(--primary); color: #fff; white-space: nowrap; }
+      .drift .b.ghost { background: transparent; color: var(--primary-text-color);
+        border: 1px solid var(--secondary-text-color); }
     </style>`;
   }
 }
@@ -1210,6 +1297,11 @@ class AipaiReefCardEditor extends HTMLElement {
             <span class="muted">${l.missing ? "(not found)" : esc(l.serial) + (l.model ? ` · ${esc(l.model)}` : "") + (l.roads ? ` · ${l.roads} ch` : "")}</span>
           </label>`).join("")
           : `<div class="hint">No AIPAI lights found yet - add a light first.</div>`}
+        <label class="row">
+          <input type="checkbox" data-quick ${cfg.quick_actions === false ? "" : "checked"}>
+          <span>Quick actions</span>
+          <span class="muted">night feed · scenes · storm</span>
+        </label>
       </div>`;
 
     const name = this.shadowRoot.querySelector("[data-name]");
@@ -1220,6 +1312,12 @@ class AipaiReefCardEditor extends HTMLElement {
     });
     this.shadowRoot.querySelectorAll("[data-serial]").forEach((cb) =>
       cb.addEventListener("change", () => this._onToggle()));
+    const quick = this.shadowRoot.querySelector("[data-quick]");
+    quick.addEventListener("change", () => {
+      if (quick.checked) delete this._config.quick_actions;   // on is the default
+      else this._config.quick_actions = false;
+      this._emit();
+    });
     this._built = true;
   }
 
@@ -1235,6 +1333,8 @@ class AipaiReefCardEditor extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-serial]").forEach((cb) => {
       cb.checked = configured === null ? true : configured.includes(cb.dataset.serial);
     });
+    const quick = this.shadowRoot.querySelector("[data-quick]");
+    if (quick) quick.checked = this._config.quick_actions !== false;
     const hint = this.shadowRoot.querySelector("[data-hint]");
     if (hint) {
       hint.textContent = configured === null
@@ -1291,11 +1391,16 @@ console.info("%c AIPAI-REEF-CARD %c loaded ", "background:#03a9f4;color:#fff", "
  * glyph, illumination %, tonight's blue level, and (if a switch is given) a
  * Moon sync toggle. Backed by the integration, which does the nightly maths.
  *
- * Config:
+ * Config - every line but `type` is optional:
  *   type: custom:aipai-moon-card
- *   entity: sensor.display_moonlight_tonight   # the Moonlight sensor (required)
- *   switch: switch.display_moon_sync           # optional: adds the sync toggle
- *   name: Display moon                         # optional heading
+ *   serial: "12345678"                         # which light (default: the first found)
+ *   name: Display moon                         # heading (default: the light's name)
+ *   entity: sensor.display_moonlight_tonight   # pin the Moonlight sensor by entity id
+ *   switch: switch.display_moon_sync           # pin the Moon sync switch by entity id
+ *
+ * With no entity given the card finds the light's Moonlight sensor by itself
+ * (by serial if you name one) and toggles moon sync through the integration, so
+ * it keeps working when entities are renamed.
  */
 const MOON_GLYPH = {
   "new moon": "🌑", "waxing crescent": "🌒", "first quarter": "🌓",
@@ -1305,14 +1410,29 @@ const MOON_GLYPH = {
 
 class AipaiMoonCard extends HTMLElement {
   setConfig(config) {
-    if (!config || !config.entity) {
-      throw new Error("aipai-moon-card: 'entity' (the Moonlight sensor) is required");
-    }
-    this._config = config;
+    this._config = config || {};
     this._root = this._root || this.attachShadow({ mode: "open" });
   }
 
   getCardSize() { return 3; }
+
+  static getStubConfig() { return {}; }
+
+  // The Moonlight sensor to show: the pinned entity, else the one belonging to
+  // the configured serial, else the first light's (by name).
+  _sensorId() {
+    if (this._config.entity) return this._config.entity;
+    const want = this._config.serial != null ? String(this._config.serial) : null;
+    const found = [];
+    for (const [id, st] of Object.entries(this._hass.states)) {
+      const a = st.attributes || {};
+      if (a.aipai_kind !== "moon") continue;
+      if (want && String(a.aipai_serial) !== want) continue;
+      found.push({ id, name: a.aipai_name || id });
+    }
+    found.sort((x, y) => x.name.localeCompare(y.name));
+    return found.length ? found[0].id : null;
+  }
 
   set hass(hass) {
     this._hass = hass;
@@ -1320,17 +1440,41 @@ class AipaiMoonCard extends HTMLElement {
   }
 
   _toggle() {
+    if (!this._hass) return;
     const sw = this._config.switch;
-    if (sw && this._hass) {
+    if (sw) {
       this._hass.callService("switch", "toggle", { entity_id: sw });
+      return;
+    }
+    // No switch pinned: go through the integration, addressed by serial.
+    const st = this._hass.states[this._sensorId()];
+    const a = (st && st.attributes) || {};
+    if (a.aipai_serial != null) {
+      this._hass.callService("aipai_light", "moon_sync",
+        { serial: String(a.aipai_serial), enable: !a.moon_sync });
     }
   }
 
   _render() {
     if (!this._hass || !this._config) return;
-    const st = this._hass.states[this._config.entity];
+    const esc = (v) => String(v == null ? "" : v)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const id = this._sensorId();
+    const st = id ? this._hass.states[id] : null;
+    if (!st) {
+      this._root.innerHTML = `<ha-card><div style="padding:16px;color:var(--secondary-text-color)">
+        No AIPAI moonlight sensor found${this._config.serial != null
+          ? ` for serial ${esc(this._config.serial)}` : ""}.</div></ha-card>`;
+      return;
+    }
     const sw = this._config.switch ? this._hass.states[this._config.switch] : null;
     const a = (st && st.attributes) || {};
+    // The toggle needs something to act on: a pinned switch, or the light's
+    // serial (sent by 0.18+ backends) for the integration's own service.
+    const canToggle = !!this._config.switch || a.aipai_serial != null;
+    // Heading: what you named the card, else the light's own name when the
+    // card found the light by itself.
+    const heading = this._config.name || (this._config.entity ? "" : a.aipai_name) || "";
     const phase = (a.phase || "—");
     const glyph = MOON_GLYPH[String(phase).toLowerCase()] || "🌙";
     const illum = a.illumination_pct != null ? `${a.illumination_pct}%` : "—";
@@ -1366,15 +1510,15 @@ class AipaiMoonCard extends HTMLElement {
         <div class="top">
           <div class="glyph">${glyph}</div>
           <div class="head">
-            ${this._config.name ? `<div class="name">${this._config.name}</div>` : ""}
-            <div class="phase">${phase}</div>
+            ${heading ? `<div class="name">${esc(heading)}</div>` : ""}
+            <div class="phase">${esc(phase)}</div>
           </div>
         </div>
         <div class="stats">
           <div class="stat"><div class="k">Illumination</div><div class="v">${illum}</div></div>
           <div class="stat"><div class="k">Tonight's light</div><div class="v">${lvl}</div></div>
         </div>
-        ${this._config.switch ? `
+        ${canToggle ? `
           <div class="toggle">
             <span class="muted">${synced ? "Moon sync on — blues track the moon" : "Moon sync off"}</span>
             <button id="sync">${synced ? "On" : "Off"}</button>

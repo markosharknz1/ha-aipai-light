@@ -247,6 +247,19 @@ def overlay_night(
     return out
 
 
+def differing_channels(expected: list[list[int]], actual: list[list[int]]) -> list[int]:
+    """Indices of the channels whose 24-hour curve differs between two sets of
+    curves. A channel present in only one of them counts as differing. Used to
+    spot a light's stored schedule no longer matching what was last written."""
+    out: list[int] = []
+    for i in range(max(len(expected), len(actual))):
+        a = validate_curve(expected[i]) if i < len(expected) else None
+        b = validate_curve(actual[i]) if i < len(actual) else None
+        if a != b:
+            out.append(i)
+    return out
+
+
 def _clamp_level(v: int) -> int:
     return max(0, min(LEVEL_MAX, int(v)))
 

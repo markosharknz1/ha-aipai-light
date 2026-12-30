@@ -218,7 +218,12 @@ class AipaiMoonlightSensor(SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
+        device = self.device_entry
+        name = (device.name_by_user or device.name) if device else None
         return {
+            "aipai_kind": "moon",       # lets the Moon card find this entity
+            "aipai_serial": self._hub.serial,
+            "aipai_name": name or self._hub.name,
             "moon_sync": self._hub.is_moon_sync,
             "phase": self._hub.moon_phase_name(),
             "illumination_pct": round(self._hub.moon_illumination() * 100),
@@ -301,6 +306,8 @@ class AipaiScheduleSensor(SensorEntity):
             "last_command": self._hub.last_ack,
             "off_until": self._hub.off_until.isoformat() if self._hub.off_until else None,
             "controlled_by": self._hub.owner,
+            # One block for the card: owner, scene, timers, acclimation, drift.
+            "aipai_status": self._hub.status(),
         }
 
 
@@ -336,8 +343,9 @@ class AipaiControlSensor(SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         hub = self._hub
         return {
-            # Which scene, while one is showing.
+            # Which scene, while one is showing, and when it hands back by itself.
             "scene": hub.scene_name,
+            "scene_until": hub.scene_until.isoformat() if hub.scene_until else None,
             # What the light goes back to when the current override ends.
             "returns_to": hub.returns_to,
             "off_until": hub.off_until.isoformat() if hub.off_until else None,

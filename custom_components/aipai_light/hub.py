@@ -18,6 +18,8 @@ from homeassistant.util import dt as dt_util
 from .const import (
     DEFAULT_LABELS,
     DOMAIN,
+    SCENE_MAINTENANCE,
+    SCENE_VIEWING,
     OWNER_LIGHTS_OFF,
     OWNER_MANUAL,
     OWNER_NIGHT_FEED,
@@ -33,6 +35,11 @@ _LOGGER = logging.getLogger(__name__)
 POLL_INTERVAL = 45              # default seconds between readconfig polls
 CLOCK_CHECK_INTERVAL = 3600    # check the UTC offset this often (catches DST fast)
 CLOCK_RESYNC_INTERVAL = 6 * 3600  # force a clock re-sync at least this often (drift)
+# Schedule-drift detection: ignore readbacks this soon after one of our own
+# writes (a reply already in flight still shows the old schedule), and only
+# flag a mismatch seen on this many readbacks in a row.
+DRIFT_SETTLE = 30
+DRIFT_READS = 2
 
 
 class AipaiLightHub:
@@ -98,12 +105,21 @@ class AipaiLightHub:
         # base - what the light was doing before any of them - to return to.
         self._look: str | None = None
         self._scene: str | None = None    # which scene, when the look is a scene
+        self.scene_until = None           # when the scene hands the light back, or None
+        self._scene_unsub = None
+        self._scene_store = None
         self._base: tuple[str, list[int]] | None = None   # (mode, manual levels %)
         self._restore_deferred = False    # base restore waiting for first state
         self._republish_pending = False   # schedule write waiting for the base
         self._off_store = None
         self._off_unsub = None
         self.off_until = None             # timed lights-off deadline, or None
+        # Schedule-drift detection (see "schedule drift" below).
+        self._expected_rows: list[list[int]] | None = None  # curves HA last wrote
+        self._last_write = 0.0            # monotonic time of our last saveconfig
+        self._drift_reads = 0             # mismatched readbacks in a row
+        self.schedule_drift = False       # the light's schedule isn't what HA wrote
+        self.drift_since = None
         self._nf_store = None
         # Transport: local HTTP (cloud-free) when an IP is supplied, else the
         # vendor cloud broker. Both feed the same on_message/on_connection_change.
@@ -139,10 +155,12 @@ class AipaiLightHub:
         )
 
     async def async_disconnect(self) -> None:
-        for unsub in (self._poll_unsub, self._clock_unsub, self._off_unsub):
+        for unsub in (self._poll_unsub, self._clock_unsub, self._off_unsub,
+                      self._scene_unsub):
             if unsub:
                 unsub()
         self._poll_unsub = self._clock_unsub = self._off_unsub = None
+        self._scene_unsub = None
         self._cancel_dropout_timer()
         self._cancel_daily_tick()
         await self.hass.async_add_executor_job(self.client.disconnect)
@@ -284,11 +302,16 @@ class AipaiLightHub:
         for i in range(min(self.roads, len(road_val))):
             road_val[i] = cmd_to_pct(self.channels[i])
         self.state.road_val_pct = road_val
-        self.client.save_config(build_saveconfig(self.state))
+        self._save()
         return True
 
     def restart(self) -> None:
         self.client.restart()
+
+    def _save(self) -> None:
+        """Send the current state to the light as one saveconfig."""
+        self._last_write = time.monotonic()
+        self.client.save_config(build_saveconfig(self.state))
 
     # -- override arbiter --------------------------------------------------
     #
@@ -350,7 +373,7 @@ class AipaiLightHub:
         vec = ([max(0, min(100, int(v))) for v in levels_pct] + [0] * n)[:n]
         self.state.road_val_pct = vec
         self.state.mode = "0"
-        self.client.save_config(build_saveconfig(self.state))
+        self._save()
         self.channels = [pct_to_cmd(vec[i]) for i in range(self.roads)]
 
     def _write_dark(self) -> None:
@@ -370,6 +393,11 @@ class AipaiLightHub:
         look, self._look, self._scene = self._look, None, None
         if look == OWNER_NIGHT_FEED and self._nf_store is not None:
             self._nf_store.discard(self.serial)
+        if look == OWNER_SCENE:
+            self._cancel_scene_timer()
+            self.scene_until = None
+            if self._scene_store is not None:
+                self._scene_store.discard(self.serial)
         return look
 
     def _drop_hold(self) -> bool:
@@ -406,12 +434,17 @@ class AipaiLightHub:
             self._fold_pending_curves()
         _LOGGER.info("WRITE %s override ended -> back to %s", self.serial,
                      "the schedule" if self.state.mode == "1" else "manual levels")
-        self.client.save_config(build_saveconfig(self.state))
+        self._save()
         self.channels = [
             pct_to_cmd(self.state.road_val_pct[i]) for i in range(self.roads)
         ]
         # Pull fresh state so a resumed schedule's live levels catch up promptly.
         self.request_refresh()
+
+    def restore_base_when_ready(self) -> None:
+        """Hand the light back to its base now - or, before the light's state is
+        known (startup), as soon as its first readconfig arrives."""
+        self._restore_base()
 
     def _user_takes_over(self) -> None:
         """An explicit mode / preset / schedule choice ends every override.
@@ -639,7 +672,7 @@ class AipaiLightHub:
         if self.state.mode == "1":
             self._fold_pending_curves()
         _LOGGER.debug("WRITE %s set_mode -> %s", self.serial, self.state.mode)
-        self.client.save_config(build_saveconfig(self.state))
+        self._save()
         self._notify()
         return True
 
@@ -653,7 +686,7 @@ class AipaiLightHub:
             _LOGGER.warning("set_timezone skipped for %s: no state read yet", self.serial)
             return False
         self.state.timezone = str(int(tz))
-        self.client.save_config(build_saveconfig(self.state))
+        self._save()
         return True
 
     def apply_schedule(
@@ -679,6 +712,7 @@ class AipaiLightHub:
             n = self.state.roads_real
             rows = list(road_data)[:n] + [",".join(["0"] * 24)] * max(0, n - len(road_data))
             self.state.road_data = rows
+            self._expect_current_rows()  # this is now the schedule HA wrote
         if open_hour is not None:
             self.state.open_hour = int(open_hour)
         if close_hour is not None:
@@ -692,7 +726,7 @@ class AipaiLightHub:
             "WRITE %s apply_schedule mode=%s curves=%s (saveconfig forces power on)",
             self.serial, self.state.mode, "yes" if road_data is not None else "unchanged",
         )
-        self.client.save_config(build_saveconfig(self.state))
+        self._save()
         return True
 
     def apply_night_light(
@@ -750,6 +784,9 @@ class AipaiLightHub:
         day = store.get_day(self.serial)
         if day:
             self.day_curves = [list(c) for c in day]
+        expected = store.get_expected(self.serial)
+        if expected:
+            self._expected_rows = [list(c) for c in expected]
 
     def _persist_night(self) -> None:
         if self._night_store is None:
@@ -888,6 +925,7 @@ class AipaiLightHub:
             return
         self._republish_pending = False
         self.state.road_data = self._composed_rows()
+        self._expect_current_rows()
 
     def _republish_schedule(self) -> None:
         """Re-write the device curves for today's acclimation factor and moon
@@ -1035,14 +1073,57 @@ class AipaiLightHub:
         if self.moon_sync:
             self._start_daily_tick()
 
-    def apply_scene(self, levels_pct: list[int], name: str = "scene") -> bool:
+    # -- scenes ------------------------------------------------------------
+
+    def attach_scene_store(self, store) -> None:  # noqa: ANN001
+        self._scene_store = store
+
+    def scene_levels(self, name: str) -> list[int] | None:
+        """Per-channel levels for a built-in scene on this fixture, or None for
+        an unknown name."""
+        if name == SCENE_MAINTENANCE:
+            # All channels full - maximum visibility for tank maintenance.
+            return [100] * self.roads
+        if name == SCENE_VIEWING:
+            # A bright, spectrally balanced look for viewing / phone photos -
+            # the same channel weighting the schedule presets use.
+            from .presets import channel_weight
+
+            return [round(100 * channel_weight(lab)) for lab in self.labels[: self.roads]]
+        return None
+
+    def status(self) -> dict[str, Any]:
+        """Everything a dashboard needs to say what this light is doing, in one
+        place (exposed on the Schedule sensor as ``aipai_status``)."""
+        drift = None
+        if self.schedule_drift:
+            drift = [str(self.labels[i]) for i in self.drift_channels() if i < len(self.labels)]
+        return {
+            "owner": self.owner,
+            "scene": self.scene_name,
+            "scene_until": self.scene_until.isoformat() if self.scene_until else None,
+            "off_until": self.off_until.isoformat() if self.off_until else None,
+            "returns_to": self.returns_to,
+            "acclimation": self.acclimation_percent() if self.is_acclimating else None,
+            "moon_sync": self.is_moon_sync,
+            "drift": drift,
+        }
+
+    def apply_scene(
+        self, levels_pct: list[int], name: str = "scene", return_minutes: int = 0
+    ) -> bool:
         """Show a fixed per-channel look now (manual mode, one saveconfig).
 
         A utility scene (e.g. all-white for maintenance). It replaces a night
-        feed or storm if one is showing, and stays until the user picks a
-        Control mode / preset or another override takes over. What the light was
-        doing before is remembered, so a night feed started from a scene still
-        returns to the schedule rather than to the scene.
+        feed or storm if one is showing. With ``return_minutes`` > 0 it hands
+        the light back by itself after that long; otherwise it stays until
+        End scene is pressed, the user picks a Control mode / preset, or another
+        override takes over. Pressing a scene again restarts its timer.
+
+        What the light was doing before is remembered, so the scene (or a night
+        feed started from it) returns to the schedule - or to dark, if a timed
+        lights-off is still running underneath. Persisted so a restart can't
+        strand the tank at the scene.
         """
         if not self.has_state:
             _LOGGER.warning("apply_scene skipped for %s: no state read yet", self.serial)
@@ -1054,8 +1135,66 @@ class AipaiLightHub:
         self._write_manual(levels_pct)
         self._look = OWNER_SCENE
         self._scene = name
+        minutes = max(0, int(return_minutes or 0))
+        if minutes:
+            self.scene_until = dt_util.utcnow() + timedelta(minutes=minutes)
+            self._scene_unsub = async_track_point_in_time(
+                self.hass, self._on_scene_expired, self.scene_until
+            )
+        if self._scene_store is not None:
+            self._scene_store.put(
+                self.serial, name,
+                self.scene_until.isoformat() if self.scene_until else None,
+                *self._base,
+            )
         self._notify()
         return True
+
+    async def async_end_scene(self) -> bool:
+        """Hand the light back from a scene (its timer, or the End scene button).
+        Does nothing when no scene is showing."""
+        if self._look != OWNER_SCENE:
+            return False
+        self._drop_look()
+        self._restore_base()
+        self._notify()
+        return True
+
+    async def async_restore_scene(self, entry: dict) -> bool:
+        """On startup, re-adopt a scene that was showing before the restart.
+
+        The device still holds the look, so nothing is written: the timer is
+        re-armed for what is left of it. Returns False if its deadline passed
+        while HA was down - the caller then hands the light back instead.
+        """
+        until = None
+        if entry.get("until"):
+            until = dt_util.parse_datetime(str(entry["until"]))
+        self._base = (str(entry.get("prev_mode", "1")), list(entry.get("prev_pct", [])))
+        if entry.get("until") and (until is None or until <= dt_util.utcnow()):
+            _LOGGER.info("Scene on %s ended while HA was down; restoring", self.serial)
+            if self._scene_store is not None:
+                self._scene_store.discard(self.serial)
+            return False
+        self._look = OWNER_SCENE
+        self._scene = str(entry.get("name") or "scene")
+        self.scene_until = until
+        if until is not None:
+            self._scene_unsub = async_track_point_in_time(
+                self.hass, self._on_scene_expired, until
+            )
+        _LOGGER.info("Re-adopted scene %s on %s", self._scene, self.serial)
+        self._notify()
+        return True
+
+    def _cancel_scene_timer(self) -> None:
+        if self._scene_unsub:
+            self._scene_unsub()
+            self._scene_unsub = None
+
+    @callback
+    def _on_scene_expired(self, _now) -> None:  # noqa: ANN001
+        self.hass.async_create_task(self.async_end_scene())
 
     def blue_channels(self) -> list[int]:
         """Channel indices whose label looks like blue - the moonlight default."""
@@ -1148,6 +1287,117 @@ class AipaiLightHub:
             else:
                 _LOGGER.info("Storm on %s stopped - %s took the light", self.serial, self.owner)
             self._notify()
+        return True
+
+    # -- schedule drift ----------------------------------------------------
+    #
+    # Home Assistant remembers the curves it last wrote to the light. Every
+    # readback is compared with them; if the light's stored schedule stops
+    # matching - something else changed it (usually the vendor app saving its
+    # own copy over ours), or one of our writes never arrived - the user is
+    # told, and can put HA's schedule back with one press or keep the light's.
+
+    def _expect_current_rows(self) -> None:
+        """What is in state.road_data is the schedule HA means the light to have."""
+        self._expected_rows = self._device_rows()
+        self._drift_reads = 0
+        self._clear_drift()
+        if self._night_store is not None:
+            self._night_store.put_expected(self.serial, self._expected_rows)
+
+    def drift_channels(self) -> list[int]:
+        """Channels whose stored curve differs from what HA last wrote."""
+        from .schedule import differing_channels
+
+        if self._expected_rows is None or not self.has_state:
+            return []
+        n = self.state.roads_real
+        return differing_channels(self._expected_rows[:n], self._device_rows()[:n])
+
+    def _check_drift(self) -> None:
+        """Run on every readconfig: has the light's schedule left ours?"""
+        rows = self._device_rows()
+        if self._expected_rows is None or len(self._expected_rows) != len(rows):
+            # First sight of this light (or its channel count changed): what it
+            # holds now is the baseline.
+            self._expect_current_rows()
+            return
+        if time.monotonic() - self._last_write < DRIFT_SETTLE:
+            return  # this reply may predate a write of ours
+        if not self.drift_channels():
+            self._drift_reads = 0
+            self._clear_drift()   # it matches again (e.g. fixed from the app)
+            return
+        self._drift_reads += 1
+        if self._drift_reads >= DRIFT_READS and not self.schedule_drift:
+            self._announce_drift()
+
+    def _announce_drift(self) -> None:
+        from homeassistant.components import persistent_notification
+
+        self.schedule_drift = True
+        self.drift_since = dt_util.utcnow()
+        labels = [
+            str(self.labels[i]) for i in self.drift_channels() if i < len(self.labels)
+        ]
+        _LOGGER.warning("AIPAI %s (%s): stored schedule no longer matches what "
+                        "Home Assistant wrote (channels: %s)",
+                        self.name, self.serial, ", ".join(labels) or "?")
+        self.hass.bus.async_fire(
+            f"{DOMAIN}_schedule_drift",
+            {"serial": self.serial, "name": self.name, "channels": labels},
+        )
+        persistent_notification.async_create(
+            self.hass,
+            f"The schedule stored on {self.name} (serial {self.serial}) no longer "
+            "matches what Home Assistant last wrote to it"
+            + (f" (channels: {', '.join(labels)})" if labels else "")
+            + ". Something else changed it - usually the vendor app saving its own "
+            "copy - or a write did not reach the light.\n\n"
+            "On the light's device page, press **Re-apply schedule** to put Home "
+            "Assistant's schedule back, or **Keep light's schedule** to accept "
+            "what is on the light now.",
+            title="Aquarium light schedule changed",
+            notification_id=f"{DOMAIN}_drift_{self.serial}",
+        )
+
+    def _clear_drift(self) -> None:
+        if not self.schedule_drift:
+            return
+        from homeassistant.components import persistent_notification
+
+        self.schedule_drift = False
+        self.drift_since = None
+        persistent_notification.async_dismiss(
+            self.hass, f"{DOMAIN}_drift_{self.serial}"
+        )
+
+    async def async_reapply_schedule(self) -> bool:
+        """Write the schedule HA last wrote back to the light (mode unchanged).
+        Safe under an override: curves alone never disturb the showing look."""
+        from .schedule import curve_to_csv
+
+        if not self.has_state or self._expected_rows is None:
+            return False
+        _LOGGER.info("WRITE %s re-applying Home Assistant's schedule", self.serial)
+        ok = self.apply_schedule(
+            road_data=[curve_to_csv(c) for c in self._expected_rows]
+        )
+        self._notify()
+        return ok
+
+    async def async_accept_schedule(self) -> bool:
+        """Keep what is on the light: its curves become the schedule HA tracks,
+        and the day layer the designer edits (with the night-light window
+        cleared, as HA adds that back itself)."""
+        if not self.has_state:
+            return False
+        _LOGGER.info("%s: keeping the light's own schedule as the new baseline", self.serial)
+        self.day_curves = None
+        self.day_curves = self._day_base()
+        self._persist_day()
+        self._expect_current_rows()
+        self._notify()
         return True
 
     # -- preview / save / discard -----------------------------------------
@@ -1284,6 +1534,7 @@ class AipaiLightHub:
                 self.channels[i] = cmd
                 if cmd > 0:
                     self._restore[i] = cmd
+            self._check_drift()
             self._notify()
             if first:
                 # We now know the device's timezone: sync its clock immediately.

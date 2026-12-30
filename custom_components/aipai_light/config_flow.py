@@ -27,6 +27,7 @@ from .const import (
     CONF_DEVICE_TYPE,
     CONF_DROPOUT_DEBOUNCE,
     CONF_MOON_FLOOR,
+    CONF_SCENE_RETURN,
     CONF_LOCAL_CONTROL,
     CONF_MODEL,
     CONF_NAME,
@@ -39,6 +40,7 @@ from .const import (
     DEFAULT_ACCLIM_WEEKS,
     DEFAULT_DROPOUT_DEBOUNCE,
     DEFAULT_MOON_FLOOR,
+    DEFAULT_SCENE_RETURN,
     DEFAULT_NIGHT_FEED_LEVEL,
     DEFAULT_POLL_INTERVAL,
     DEVICE_TYPE_LIGHT,
@@ -242,6 +244,13 @@ class AipaiOptionsFlow(config_entries.OptionsFlow):
                 CONF_MOON_FLOOR,
                 default=opts.get(CONF_MOON_FLOOR, DEFAULT_MOON_FLOOR),
             )] = vol.All(vol.Coerce(int), vol.Range(min=0, max=100))
+
+            # Scenes hand the light back by themselves after this many minutes
+            # (0 = stay until changed).
+            fields[vol.Optional(
+                CONF_SCENE_RETURN,
+                default=opts.get(CONF_SCENE_RETURN, DEFAULT_SCENE_RETURN),
+            )] = vol.All(vol.Coerce(int), vol.Range(min=0, max=720))
 
             hub = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
             labels = list(getattr(hub, "labels", []))[: getattr(hub, "roads", 0)] if hub else []

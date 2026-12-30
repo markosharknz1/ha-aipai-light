@@ -94,10 +94,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         nf_store = await async_get_nf_store(hass)
         hub.attach_nf_store(nf_store)
         nf_pending = nf_store.get(serial)
+
+        # A scene that was showing: re-adopt it (and its return timer). If its
+        # deadline passed while HA was down, the light is handed back below.
+        from .scene_store import async_get_scene_store
+
+        scene_store = await async_get_scene_store(hass)
+        hub.attach_scene_store(scene_store)
+        scene_pending = scene_store.get(serial)
+        scene_live = bool(scene_pending) and await hub.async_restore_scene(scene_pending)
+
         pending = off_store.get(serial)
         if pending:
-            # A night feed showing on top of the lights-off must not be blanked.
-            await hub.async_restore_off(pending, covered=bool(nf_pending))
+            # A night feed or scene showing on top of the lights-off must not be
+            # blanked.
+            await hub.async_restore_off(
+                pending, covered=bool(nf_pending) or scene_live
+            )
+        elif scene_pending and not scene_live:
+            hub.restore_base_when_ready()
 
         from .night_store import async_get_night_store
 

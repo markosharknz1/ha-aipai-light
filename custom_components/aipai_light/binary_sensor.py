@@ -30,7 +30,7 @@ async def async_setup_entry(
 ) -> None:
     hub = hass.data[DOMAIN][entry.entry_id]
     if isinstance(hub, AipaiLightHub):
-        async_add_entities([AipaiConnectivitySensor(hub)])
+        async_add_entities([AipaiConnectivitySensor(hub), AipaiScheduleDriftSensor(hub)])
 
 
 class AipaiConnectivitySensor(BinarySensorEntity):
@@ -67,4 +67,40 @@ class AipaiConnectivitySensor(BinarySensorEntity):
         return {
             "last_seen": last_seen.isoformat() if last_seen else None,
             "downtime_seconds": downtime,
+        }
+
+
+class AipaiScheduleDriftSensor(BinarySensorEntity):
+    """on = the schedule stored on the light is not the one Home Assistant last
+    wrote (something else changed it, or a write never arrived). Clears when it
+    matches again - after Re-apply schedule, Keep light's schedule, or any new
+    schedule save from Home Assistant."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_name = "Schedule out of sync"
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, hub: AipaiLightHub) -> None:
+        self._hub = hub
+        self._attr_unique_id = f"{hub.serial}_schedule_drift"
+        self._attr_device_info = hub.device_info
+        hub.register_entity(self)
+
+    @property
+    def available(self) -> bool:
+        return self._hub.available and self._hub.has_state
+
+    @property
+    def is_on(self) -> bool:
+        return self._hub.schedule_drift
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        hub = self._hub
+        chans = hub.drift_channels() if hub.schedule_drift else []
+        return {
+            "channels": [str(hub.labels[i]) for i in chans if i < len(hub.labels)],
+            "since": hub.drift_since.isoformat() if hub.drift_since else None,
         }
